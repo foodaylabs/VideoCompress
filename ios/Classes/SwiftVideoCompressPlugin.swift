@@ -378,7 +378,15 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
                 }
 
                 // Tone-map HDR→SDR via CIImage render through sRGB CIContext
-                let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+                var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+
+                // Scale down to output dimensions (e.g. 4K → 1080p).
+                // Without this, render() does a 1:1 pixel copy and crops.
+                let scaleX = outWidth / ciImage.extent.width
+                let scaleY = outHeight / ciImage.extent.height
+                if scaleX != 1.0 || scaleY != 1.0 {
+                    ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                }
 
                 guard let outputPixelBufferPool = pixelBufferAdaptor.pixelBufferPool else {
                     continue
