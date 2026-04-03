@@ -43,7 +43,7 @@ class MediaInfo {
     duration = double.tryParse('${json['duration']}');
     isCancel = json['isCancel'];
     isHdr = json['isHdr'];
-    file = File(path!);
+    file = path != null ? File(path!) : null;
   }
 
   Map<String, dynamic> toJson() {
@@ -64,7 +64,9 @@ class MediaInfo {
     if (isHdr != null) {
       data['isHdr'] = isHdr;
     }
-    data['file'] = File(path!).toString();
+    if (path != null) {
+      data['file'] = File(path!).toString();
+    }
     return data;
   }
 }

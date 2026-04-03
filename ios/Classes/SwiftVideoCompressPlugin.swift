@@ -5,9 +5,18 @@ import CoreImage
 public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
     private let channelName = "video_compress"
     private var exporter: AVAssetExportSession? = nil
+    private var assetReader: AVAssetReader? = nil
+    private var assetWriter: AVAssetWriter? = nil
     private var stopCommand = false
     private let channel: FlutterMethodChannel
     private let avController = AvController()
+
+    // Reuse CIContext across calls — creation is expensive
+    private lazy var ciContext: CIContext = {
+        CIContext(options: [
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!
+        ])
+    }()
 
     init(channel: FlutterMethodChannel) {
         self.channel = channel
@@ -305,12 +314,22 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         writer.add(videoWriterInput)
 
         var audioWriterInput: AVAssetWriterInput? = nil
-        if isIncludeAudio, sourceAudioTrack != nil {
+        if isIncludeAudio, let audioTrack = sourceAudioTrack {
+            // Read source audio format to match channel count and sample rate
+            var sampleRate: Int = 44100
+            var channelCount: Int = 2
+            if let formatDesc = audioTrack.formatDescriptions.first {
+                let desc = formatDesc as! CMFormatDescription
+                if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
+                    sampleRate = Int(asbd.mSampleRate)
+                    channelCount = Int(asbd.mChannelsPerFrame)
+                }
+            }
             let audioWriterSettings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: 44100,
-                AVNumberOfChannelsKey: 2,
-                AVEncoderBitRateKey: 128000
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: channelCount,
+                AVEncoderBitRateKey: channelCount > 1 ? 128000 : 64000
             ]
             let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioWriterSettings)
             audioInput.expectsMediaDataInRealTime = false
@@ -318,11 +337,8 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             audioWriterInput = audioInput
         }
 
-        // --- CIContext for HDR→SDR tone mapping ---
-        // Rendering through sRGB color space forces Core Image to tone-map from HDR
-        let ciContext = CIContext(options: [
-            .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!
-        ])
+        // Use the shared CIContext for HDR→SDR tone mapping
+        let ciContext = self.ciContext
 
         // --- Start reading/writing ---
         guard reader.startReading() else {
@@ -334,6 +350,10 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             return
         }
         writer.startSession(atSourceTime: .zero)
+
+        // Store for cancellation support
+        self.assetReader = reader
+        self.assetWriter = writer
 
         // Progress reporting
         let totalDuration = sourceAsset.duration.seconds
@@ -354,55 +374,76 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             var frameIndex = 0
 
             while videoWriterInput.isReadyForMoreMediaData && !self.stopCommand {
-                guard let sampleBuffer = videoReaderOutput.copyNextSampleBuffer() else {
-                    videoWriterInput.markAsFinished()
-                    dispatchGroup.leave()
-                    return
+                // autoreleasepool ensures each frame's CIImage, pixel buffers, and
+                // intermediate objects are freed per-iteration. Without this, 4K BGRA
+                // frames (~33MB each) accumulate and hit the memory limit.
+                let shouldExit = autoreleasepool { () -> Bool in
+                    guard let sampleBuffer = videoReaderOutput.copyNextSampleBuffer() else {
+                        videoWriterInput.markAsFinished()
+                        dispatchGroup.leave()
+                        return true
+                    }
+
+                    let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+
+                    // Frame rate control: skip frames to match target frame rate.
+                    // Increment after check so first frame (index 0) is always kept.
+                    let currentFrame = frameIndex
+                    frameIndex += 1
+                    if currentFrame % frameSkipInterval != 0 && frameSkipInterval > 1 {
+                        return false
+                    }
+
+                    // Update progress
+                    if totalDuration > 0 {
+                        progressValue = Float(presentationTime.seconds / totalDuration)
+                    }
+
+                    guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+                        return false
+                    }
+
+                    // Tone-map HDR→SDR via CIImage render through sRGB CIContext
+                    var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+
+                    // Scale down to output dimensions (e.g. 4K → 1080p).
+                    // Without this, render() does a 1:1 pixel copy and crops.
+                    let scaleX = outWidth / ciImage.extent.width
+                    let scaleY = outHeight / ciImage.extent.height
+                    if scaleX != 1.0 || scaleY != 1.0 {
+                        ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+                    }
+
+                    var outputPixelBuffer: CVPixelBuffer?
+                    if let pool = pixelBufferAdaptor.pixelBufferPool {
+                        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outputPixelBuffer)
+                    }
+                    // Fallback: create pixel buffer directly if pool is unavailable.
+                    // This shouldn't normally fire — if it does, something is wrong with the writer state.
+                    if outputPixelBuffer == nil {
+                        print("[video_compress] WARNING: pixelBufferPool unavailable, creating buffer directly (frame \(currentFrame))")
+                        let attrs: [String: Any] = [
+                            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                            kCVPixelBufferWidthKey as String: Int(outWidth),
+                            kCVPixelBufferHeightKey as String: Int(outHeight),
+                            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+                        ]
+                        CVPixelBufferCreate(nil, Int(outWidth), Int(outHeight),
+                            kCVPixelFormatType_32BGRA, attrs as CFDictionary, &outputPixelBuffer)
+                    }
+                    guard let outBuffer = outputPixelBuffer else {
+                        return false
+                    }
+
+                    // Render the CIImage into the output buffer.
+                    // Because ciContext uses sRGB working color space, this performs
+                    // automatic tone mapping from HDR (PQ/HLG + BT.2020) to SDR (BT.709).
+                    ciContext.render(ciImage, to: outBuffer)
+
+                    pixelBufferAdaptor.append(outBuffer, withPresentationTime: presentationTime)
+                    return false
                 }
-
-                let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-
-                // Frame rate control: skip frames to match target frame rate
-                frameIndex += 1
-                if frameIndex % frameSkipInterval != 0 && frameSkipInterval > 1 {
-                    continue
-                }
-
-                // Update progress
-                if totalDuration > 0 {
-                    progressValue = Float(presentationTime.seconds / totalDuration)
-                }
-
-                guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-                    continue
-                }
-
-                // Tone-map HDR→SDR via CIImage render through sRGB CIContext
-                var ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-
-                // Scale down to output dimensions (e.g. 4K → 1080p).
-                // Without this, render() does a 1:1 pixel copy and crops.
-                let scaleX = outWidth / ciImage.extent.width
-                let scaleY = outHeight / ciImage.extent.height
-                if scaleX != 1.0 || scaleY != 1.0 {
-                    ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
-                }
-
-                guard let outputPixelBufferPool = pixelBufferAdaptor.pixelBufferPool else {
-                    continue
-                }
-                var outputPixelBuffer: CVPixelBuffer?
-                CVPixelBufferPoolCreatePixelBuffer(nil, outputPixelBufferPool, &outputPixelBuffer)
-                guard let outBuffer = outputPixelBuffer else {
-                    continue
-                }
-
-                // Render the CIImage into the output buffer.
-                // Because ciContext uses sRGB working color space, this performs
-                // automatic tone mapping from HDR (PQ/HLG + BT.2020) to SDR (BT.709).
-                ciContext.render(ciImage, to: outBuffer)
-
-                pixelBufferAdaptor.append(outBuffer, withPresentationTime: presentationTime)
+                if shouldExit { return }
             }
 
             if self.stopCommand {
@@ -438,6 +479,8 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
 
             if self.stopCommand {
                 self.stopCommand = false
+                self.assetReader = nil
+                self.assetWriter = nil
                 reader.cancelReading()
                 writer.cancelWriting()
                 var json = self.getMediaInfoJson(path)
@@ -449,6 +492,16 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
 
             writer.finishWriting {
                 DispatchQueue.main.async {
+                    self.assetReader = nil
+                    self.assetWriter = nil
+
+                    if writer.status == .failed {
+                        result(FlutterError(code: self.channelName,
+                            message: "HDR compression failed: \(writer.error?.localizedDescription ?? "unknown")",
+                            details: nil))
+                        return
+                    }
+
                     if deleteOrigin {
                         let fileManager = FileManager.default
                         if fileManager.fileExists(atPath: path) {
@@ -565,6 +618,8 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
     private func cancelCompression(_ result: FlutterResult) {
         stopCommand = true
         exporter?.cancelExport()
+        assetReader?.cancelReading()
+        assetWriter?.cancelWriting()
         result("")
     }
 
