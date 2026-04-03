@@ -15,6 +15,7 @@ class MediaInfo {
   /// milliseconds
   double? duration;
   bool? isCancel;
+  bool? isHdr;
   File? file;
 
   MediaInfo({
@@ -27,6 +28,7 @@ class MediaInfo {
     this.filesize,
     this.duration,
     this.isCancel,
+    this.isHdr,
     this.file,
   });
 
@@ -40,6 +42,7 @@ class MediaInfo {
     filesize = json['filesize'];
     duration = double.tryParse('${json['duration']}');
     isCancel = json['isCancel'];
+    isHdr = json['isHdr'];
     file = File(path!);
   }
 
@@ -57,6 +60,9 @@ class MediaInfo {
     data['duration'] = duration;
     if (isCancel != null) {
       data['isCancel'] = isCancel;
+    }
+    if (isHdr != null) {
+      data['isHdr'] = isHdr;
     }
     data['file'] = File(path!).toString();
     return data;
