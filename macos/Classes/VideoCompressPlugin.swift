@@ -114,6 +114,7 @@ public class VideoCompressPlugin: NSObject, FlutterPlugin {
         
         let width = abs(size.width)
         let height = abs(size.height)
+        let frameRate = Double(track.nominalFrameRate)
         
         let dictionary = [
             "path":Utility.excludeFileProtocol(path),
@@ -123,7 +124,8 @@ public class VideoCompressPlugin: NSObject, FlutterPlugin {
             "height":height,
             "duration":duration,
             "filesize":filesize,
-            "orientation":orientation
+            "orientation":orientation,
+            "frameRate":frameRate
             ] as [String : Any?]
         return dictionary
     }

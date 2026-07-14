@@ -148,6 +148,7 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         let height = abs(size.height)
 
         let isHdr = isVideoHDR(track: track)
+        let frameRate = Double(track.nominalFrameRate)
 
         let dictionary = [
             "path":Utility.excludeFileProtocol(path),
@@ -158,7 +159,8 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
             "duration":duration,
             "filesize":filesize,
             "orientation":orientation,
-            "isHdr":isHdr
+            "isHdr":isHdr,
+            "frameRate":frameRate
             ] as [String : Any?]
         return dictionary
     }
