@@ -121,8 +121,14 @@ class VideoCompressPlugin : MethodCallHandler, FlutterPlugin {
                         videoTrackStrategy = DefaultVideoStrategy.atMost(720, 1280).build()
                     }
                     7 -> {
-                        videoTrackStrategy = DefaultVideoStrategy.atMost(1080, 1920).build()
-                    }                    
+                        // Honor caller frameRate so high-FPS sources (e.g. 60fps) are
+                        // re-encoded to a widely supported rate for Android MediaCodec.
+                        val builder = DefaultVideoStrategy.atMost(1080, 1920)
+                        if (frameRate != null) {
+                            builder.frameRate(frameRate)
+                        }
+                        videoTrackStrategy = builder.build()
+                    }
                 }
 
                 audioTrackStrategy = if (includeAudio) {

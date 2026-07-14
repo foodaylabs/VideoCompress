@@ -16,6 +16,9 @@ class MediaInfo {
   double? duration;
   bool? isCancel;
   bool? isHdr;
+
+  /// Frames per second when available from the container / track metadata.
+  double? frameRate;
   File? file;
 
   MediaInfo({
@@ -29,6 +32,7 @@ class MediaInfo {
     this.duration,
     this.isCancel,
     this.isHdr,
+    this.frameRate,
     this.file,
   });
 
@@ -43,6 +47,7 @@ class MediaInfo {
     duration = double.tryParse('${json['duration']}');
     isCancel = json['isCancel'];
     isHdr = json['isHdr'];
+    frameRate = double.tryParse('${json['frameRate']}');
     file = path != null ? File(path!) : null;
   }
 
@@ -63,6 +68,9 @@ class MediaInfo {
     }
     if (isHdr != null) {
       data['isHdr'] = isHdr;
+    }
+    if (frameRate != null) {
+      data['frameRate'] = frameRate;
     }
     if (path != null) {
       data['file'] = File(path!).toString();

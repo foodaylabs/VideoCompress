@@ -2,6 +2,8 @@ package com.example.video_compress
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -31,6 +33,38 @@ class Utility(private val channelName: String) {
         return timeStamp.toLong()
     }
 
+    private fun readFrameRate(path: String, retriever: MediaMetadataRetriever): Double? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val captureRate = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                ?.toDoubleOrNull()
+            if (captureRate != null && captureRate > 0) {
+                return captureRate
+            }
+        }
+
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(path)
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("video/")) continue
+                if (!format.containsKey(MediaFormat.KEY_FRAME_RATE)) break
+                return try {
+                    format.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble()
+                } catch (_: ClassCastException) {
+                    format.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble()
+                }
+            }
+        } catch (_: Exception) {
+            // Ignore; frame rate is optional metadata.
+        } finally {
+            extractor.release()
+        }
+        return null
+    }
+
     fun getMediaInfoJson(context: Context, path: String): JSONObject {
         val file = File(path)
         val retriever = MediaMetadataRetriever()
@@ -57,6 +91,7 @@ class Utility(private val channelName: String) {
             width = height
             height = tmp
         }
+        val frameRate = readFrameRate(path, retriever)
 
         retriever.release()
 
@@ -71,6 +106,9 @@ class Utility(private val channelName: String) {
         json.put("filesize", filesize)
         if (ori != null) {
             json.put("orientation", ori)
+        }
+        if (frameRate != null) {
+            json.put("frameRate", frameRate)
         }
 
         return json
