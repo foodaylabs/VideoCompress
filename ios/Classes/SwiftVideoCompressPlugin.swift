@@ -266,13 +266,24 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         reader.add(videoReaderOutput)
 
         var audioReaderOutput: AVAssetReaderTrackOutput? = nil
-        var sourceAudioTrack: AVAssetTrack? = nil
+        var outputSampleRate = 44100
+        var outputChannelCount = 2
         if isIncludeAudio {
             let audioTracks = sourceAsset.tracks(withMediaType: .audio)
-            if let audioTrack = audioTracks.first {
-                sourceAudioTrack = audioTrack
+            // Spatial audio recordings carry a multichannel track next to a stereo
+            // one, so prefer a track that needs no downmix.
+            let audioTrack = audioTracks.first { (1...2).contains(audioFormat(of: $0)?.mChannelsPerFrame ?? 0) }
+                ?? audioTracks.first
+            if let audioTrack = audioTrack {
+                if let format = audioFormat(of: audioTrack) {
+                    outputSampleRate = Int(format.mSampleRate)
+                    // AVAssetWriterInput throws an uncatchable NSException for more than
+                    // two channels without AVChannelLayoutKey, so downmix to stereo.
+                    outputChannelCount = min(max(Int(format.mChannelsPerFrame), 1), 2)
+                }
                 let audioSettings: [String: Any] = [
-                    AVFormatIDKey: kAudioFormatLinearPCM
+                    AVFormatIDKey: kAudioFormatLinearPCM,
+                    AVNumberOfChannelsKey: outputChannelCount
                 ]
                 let audioOutput = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: audioSettings)
                 audioOutput.alwaysCopiesSampleData = false
@@ -316,22 +327,12 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
         writer.add(videoWriterInput)
 
         var audioWriterInput: AVAssetWriterInput? = nil
-        if isIncludeAudio, let audioTrack = sourceAudioTrack {
-            // Read source audio format to match channel count and sample rate
-            var sampleRate: Int = 44100
-            var channelCount: Int = 2
-            if let formatDesc = audioTrack.formatDescriptions.first {
-                let desc = formatDesc as! CMFormatDescription
-                if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
-                    sampleRate = Int(asbd.mSampleRate)
-                    channelCount = Int(asbd.mChannelsPerFrame)
-                }
-            }
+        if audioReaderOutput != nil {
             let audioWriterSettings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVSampleRateKey: sampleRate,
-                AVNumberOfChannelsKey: channelCount,
-                AVEncoderBitRateKey: channelCount > 1 ? 128000 : 64000
+                AVSampleRateKey: outputSampleRate,
+                AVNumberOfChannelsKey: outputChannelCount,
+                AVEncoderBitRateKey: outputChannelCount > 1 ? 128000 : 64000
             ]
             let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioWriterSettings)
             audioInput.expectsMediaDataInRealTime = false
@@ -518,6 +519,11 @@ public class SwiftVideoCompressPlugin: NSObject, FlutterPlugin {
                 }
             }
         }
+    }
+
+    private func audioFormat(of track: AVAssetTrack) -> AudioStreamBasicDescription? {
+        guard let formatDesc = track.formatDescriptions.first else { return nil }
+        return CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc as! CMFormatDescription)?.pointee
     }
 
     private func calculateBitRate(width: CGFloat, height: CGFloat) -> Int {
